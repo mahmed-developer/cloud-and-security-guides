@@ -1,0 +1,93 @@
+# The full version of the pipeline in "A pipeline that can say no".
+# Copy it to .github/workflows/ in your own repository, then change what is marked CHANGE.
+# It expects a Node.js app with a package-lock.json and a Dockerfile.
+name: secure-pipeline
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  # Before you update a version, take the new checksum from the project's own release page.
+  GITLEAKS_VERSION: 8.30.1
+  GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+  TRIVY_VERSION: 0.77.0
+  TRIVY_SHA256: c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6
+  SEMGREP_VERSION: 1.190.0
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    steps:
+      # Actions are pinned to a full commit hash. A tag can be moved, a hash can't.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # the whole history, so old secrets are found too
+          persist-credentials: false
+
+      - name: Install the scanners, and verify them
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin"
+          cd "$RUNNER_TEMP"
+          curl -fsSLo gitleaks.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  gitleaks.tgz" | sha256sum -c
+          curl -fsSLo trivy.tgz "https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}/trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          echo "${TRIVY_SHA256}  trivy.tgz" | sha256sum -c
+          tar -xzf gitleaks.tgz -C bin gitleaks
+          tar -xzf trivy.tgz -C bin trivy
+          python3 -m venv semgrep
+          semgrep/bin/pip install --quiet "semgrep==${SEMGREP_VERSION}"
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+          echo "$RUNNER_TEMP/semgrep/bin" >> "$GITHUB_PATH"
+
+      - name: 1. Secrets
+        run: gitleaks git --redact .
+      - name: 2. Flaws in your code
+        run: semgrep scan --error --config p/default
+      - name: 3. Dependencies
+        run: npm ci && npm audit --audit-level=high
+      - name: 4. Configuration, such as Terraform and the Dockerfile
+        run: trivy config --severity HIGH,CRITICAL --exit-code 1 .
+      - name: Build the image
+        run: docker build -t app . && docker save app -o app.tar
+      - name: 5. The image
+        # --ignore-unfixed skips flaws that nobody can fix yet
+        # Findings under npm itself? The official Node image includes it. If your app doesn't need npm
+        # to run, end the install step in your Dockerfile with: && rm -rf /usr/local/lib/node_modules/npm
+        run: trivy image --severity HIGH,CRITICAL --ignore-unfixed --exit-code 1 app
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: image
+          path: app.tar
+          retention-days: 1
+
+  deploy:
+    needs: check # skipped if any check fails
+    # Runs only on main, and only after you set the repository variable DEPLOY_ROLE
+    if: github.ref == 'refs/heads/main' && vars.DEPLOY_ROLE != ''
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write # to sign in to AWS with OIDC, without a stored key
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: image
+      - uses: aws-actions/configure-aws-credentials@789683517d297d8e6dae7a179e3ab5483a61a739 # v6.3.3
+        with:
+          role-to-assume: ${{ vars.DEPLOY_ROLE }}
+          aws-region: eu-central-1 # CHANGE
+      - name: Push the image that was scanned
+        env:
+          REPOSITORY: ${{ vars.ECR_REPOSITORY }} # CHANGE: set it to <account>.dkr.ecr.<region>.amazonaws.com/<name>
+        run: |
+          docker load -i app.tar
+          aws ecr get-login-password | docker login --username AWS --password-stdin "${REPOSITORY%%/*}"
+          docker tag app "$REPOSITORY:$GITHUB_SHA"
+          docker push "$REPOSITORY:$GITHUB_SHA"
+      # CHANGE: add the step that starts the new image, for example an ECS or Kubernetes update
